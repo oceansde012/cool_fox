@@ -111,6 +111,26 @@ impl Made {
     }
 }
 
+/// Occupied `HostHeap::kept` slots across live heaps, counted only for MEMSTATS.
+static KEPT_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn kept_slots() -> u64 {
+    KEPT_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if crate::mem_stats::enabled() {
+            // The heap owns its slots exclusively here, so this needs no locks.
+            let occupied = self.kept
+                .iter_mut()
+                .filter_map(|slot| slot.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref())
+                .count();
+            KEPT_SLOTS.fetch_sub(occupied as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
@@ -2919,6 +2939,18 @@ impl HostHeap {
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
+            }
+            if crate::mem_stats::enabled() {
+                use std::sync::atomic::Ordering::Relaxed;
+                match (slot.is_some(), resource.is_some()) {
+                    (false, true) => {
+                        KEPT_SLOTS.fetch_add(1, Relaxed);
+                    }
+                    (true, false) => {
+                        KEPT_SLOTS.fetch_sub(1, Relaxed);
+                    }
+                    _ => {}
+                }
             }
             std::mem::replace(&mut *slot, resource)
         };

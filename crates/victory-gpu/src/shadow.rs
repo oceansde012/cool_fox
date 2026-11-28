@@ -2860,10 +2860,7 @@ pub(crate) fn memory() -> [u64; 6] {
             .sum();
         (seen.len() as u64, bytes)
     };
-    let (kept, kept_bytes) = {
-        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
-    };
+    let (kept, kept_bytes) = snapshot_pool_counts();
     [
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed),
@@ -2872,6 +2869,23 @@ pub(crate) fn memory() -> [u64; 6] {
         kept,
         kept_bytes,
     ]
+}
+
+pub(crate) fn snapshot_pool_counts() -> (u64, u64) {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum())
+}
+
+/// Each two-sided copy has staging of the same size as its shader-side buffer.
+pub(crate) fn card_staging_bytes() -> u64 {
+    CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn retired_buffers(shadow: &Shadow, mut visit: impl FnMut(&ID3D12Resource)) {
+    visit(&shadow.buffer);
+    if let Some(card) = &shadow.card {
+        visit(&card.staging);
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
@@ -5344,6 +5358,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+
+pub(crate) fn exact_counts() -> (u64, u64) {
+    let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    (exact.1.len() as u64, exact.1.keys().map(|&(_, len)| len.next_multiple_of(256)).sum())
+}
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

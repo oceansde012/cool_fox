@@ -1196,7 +1196,7 @@ static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 #[cfg(windows)]
-type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
 /// A title texture's host side. The host copy is made when something first
 /// uses the texture, not when the title creates it: the title
@@ -1383,6 +1383,16 @@ static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 #[cfg(windows)]
 fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+pub(crate) fn textures_set_len() -> usize {
+    textures().len()
+}
+
+#[cfg(windows)]
+pub(crate) fn replaced_len() -> usize {
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// The title textures the host renders to or writes (targets, depth,
@@ -2276,6 +2286,10 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -2343,7 +2357,7 @@ impl Drop for HostTexture {
 
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory line.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }

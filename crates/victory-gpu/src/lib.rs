@@ -46,6 +46,8 @@ mod inplace;
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(any(windows, test))]
+mod mem_stats;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

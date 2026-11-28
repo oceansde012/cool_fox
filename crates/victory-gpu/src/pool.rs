@@ -362,6 +362,23 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// Total, fully free and partially free blocks, then reserved, held and reusable bytes.
+pub(crate) fn texture_counts() -> [u64; 6] {
+    let pool = lock(&TEXTURES);
+    let (mut total, mut empty, mut partial, mut free_bytes) = (0, 0, 0, 0);
+    for block in pool.blocks.iter().flatten() {
+        total += 1;
+        if block.free.whole(BLOCK) {
+            empty += 1;
+            free_bytes += BLOCK;
+        } else if !block.free.0.is_empty() {
+            partial += 1;
+            free_bytes += block.free.0.values().sum::<u64>();
+        }
+    }
+    [total, empty, partial, total * BLOCK, HELD.load(Ordering::Relaxed), free_bytes]
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {

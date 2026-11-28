@@ -421,11 +421,12 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
+fn sweep(submitter: &Host) {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+    let sweep_on = *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0"));
+    if !sweep_on && !crate::mem_stats::enabled() {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -438,17 +439,23 @@ fn sweep() {
     {
         return;
     }
+    if !sweep_on {
+        crate::mem_stats::log_if_due(submitter, None);
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let video_memory = host().and_then(|h| h.video_memory());
+    crate::pool::room(video_memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::mem_stats::log_if_due(submitter, video_memory);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -486,6 +493,73 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+/// Queue length and estimated bytes of the distinct host resources it references.
+pub(crate) fn retired_memory(host: &Host) -> (usize, u64) {
+    use crate::resource::{HostTexture, Made, Twin};
+    use std::sync::Arc;
+
+    enum Footprint {
+        Bytes(u64),
+        Desc(D3D12_RESOURCE_DESC),
+    }
+    let mut resources = std::collections::HashMap::new();
+    let len = {
+        let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut add = |resource: &ID3D12Resource, bytes: Option<u64>| {
+            let key = resource.as_raw() as usize;
+            if let Some(bytes) = bytes {
+                resources.insert(key, Footprint::Bytes(bytes));
+            } else {
+                // SAFETY: the queue holds the resource live while we copy its description.
+                resources.entry(key).or_insert_with(|| Footprint::Desc(unsafe { resource.GetDesc() }));
+            }
+        };
+        for (_, item) in retired.iter() {
+            let object = match item {
+                Retired::Resource(resource) => {
+                    add(resource, None);
+                    continue;
+                }
+                Retired::Any(object) => object,
+            };
+            let (texture, twin) = if let Some((texture, twin)) = object.downcast_ref::<Made>() {
+                (Some(texture), twin.as_ref())
+            } else {
+                (object.downcast_ref::<Arc<HostTexture>>(), object.downcast_ref::<Arc<Twin>>())
+            };
+            if let Some(texture) = texture {
+                add(&texture.texture, Some(texture.bytes()));
+            }
+            if let Some(twin) = twin {
+                add(&twin.colour.texture, Some(twin.colour.bytes()));
+                if let Some(plane) = &twin.plane {
+                    add(&plane.texture, Some(plane.bytes()));
+                }
+                if let Some(through) = &twin.through {
+                    add(through, None);
+                }
+            }
+            if let Some(shadow) = object.downcast_ref::<Arc<crate::shadow::Shadow>>() {
+                crate::shadow::retired_buffers(shadow, |buffer| add(buffer, None));
+            }
+        }
+        retired.len()
+    };
+    let bytes = resources
+        .into_values()
+        .map(|footprint| match footprint {
+            Footprint::Bytes(bytes) => bytes,
+            Footprint::Desc(desc) if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => desc.Width,
+            Footprint::Desc(desc) => {
+                // SAFETY: the driver only reads the copied description. No queue lock is held.
+                let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
+                if bytes == u64::MAX { 0 } else { bytes }
+            }
+        })
+        .sum();
+    (len, bytes)
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -5536,7 +5610,7 @@ impl Host {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
+            sweep(self);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
@@ -5545,7 +5619,7 @@ impl Host {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
+            sweep(self);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
