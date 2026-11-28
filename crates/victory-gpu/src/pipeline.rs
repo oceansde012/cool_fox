@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    wave64_refused: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,6 +120,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                wave64_refused: std::sync::atomic::AtomicBool::new(false),
             })
         })
         .clone()
@@ -172,16 +176,31 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        if crate::drop_stats::on()
+                            && e.ends_with("no wave32 lowering for this wave64 program is not supported")
+                        {
+                            self.wave64_refused.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        );
+                    }
                 }
                 done.ok()
             })
             .as_ref()
+    }
+
+    pub(crate) fn drop_stats_digest(&self) -> Option<[u8; 16]> {
+        // The DXBC digest is in the header, before the part table.
+        if self.stage != "compute" || !self.container.starts_with(b"DXBC") {
+            return None;
+        }
+        self.container.get(4..20)?.try_into().ok()
     }
 }
 
@@ -456,7 +475,25 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(&pipeline(this).host, false)
+}
+
+/// A lookup that discards the work if its pipeline is unavailable.
+#[cfg(windows)]
+pub(crate) fn work_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        record_drop(this, crate::drop_stats::Reason::NoHostPipelineOther);
+        return None;
+    }
+    make::ready(&pipeline(this).host, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn record_drop(this: This, reason: crate::drop_stats::Reason) {
+    if crate::drop_stats::on() {
+        let shaders = if this.is_null() { &[] } else { pipeline(this).shaders.as_slice() };
+        crate::drop_stats::pipeline(reason, shaders);
+    }
 }
 
 /// Host pipelines queued and not made yet.

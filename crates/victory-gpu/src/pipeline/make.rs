@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::drop_stats::{self, Reason};
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -179,6 +181,19 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
+fn record_failed_pipeline(p: &Pending) {
+    if let Some(shader) = p.shaders.iter().find(|s| matches!(s.translated.get(), Some(None))) {
+        let reason = if shader.wave64_refused.load(Ordering::Relaxed) {
+            Reason::NoHostPipelineWave64
+        } else {
+            Reason::PipelineFailed
+        };
+        drop_stats::shader(reason, shader);
+    } else {
+        drop_stats::pipeline(Reason::NoHostPipelineOther, &p.shaders);
+    }
+}
+
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
@@ -220,8 +235,11 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready(p: &Arc<Pending>, count_drop: bool) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
+        if count_drop && drop_stats::on() {
+            drop_stats::pipeline(Reason::NoHostPipelineOther, &p.shaders);
+        }
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -233,7 +251,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    // Classify the same snapshot that decides whether the work runs.
+    match p.made.get() {
+        Some(Some(host)) => Some(host),
+        missing => {
+            if count_drop && drop_stats::on() {
+                if missing.is_none() {
+                    drop_stats::pipeline(Reason::PipelineBeingMade, &p.shaders);
+                } else {
+                    record_failed_pipeline(p);
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -577,7 +608,7 @@ mod tests {
     #[test]
     fn first_use_is_made_by_a_worker() {
         let p = Arc::new(Pending::new(Vec::new(), None));
-        assert!(ready(&p).is_none());
+        assert!(ready(&p, false).is_none());
         assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         let started = Instant::now();
         while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
@@ -595,7 +626,7 @@ mod tests {
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
-        assert!(ready(&p).is_none());
+        assert!(ready(&p, false).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
     }
