@@ -20,9 +20,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use crate::drop_stats::{self, Reason};
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+use crate::pipeline::Shader;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -1407,11 +1409,16 @@ impl State {
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
+        shader: &Shader,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
-        }?;
+        };
+        let Some(heap) = heap else {
+            drop_stats::bind_failure(Reason::NoViewHeapTitleMemory, shader, compute);
+            return None;
+        };
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
         // (What it may write: its root views of unordered access.)
         let written: Vec<u64> = t
@@ -1437,7 +1444,11 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        let ready = crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads);
+        if ready.is_none() {
+            drop_stats::bind_failure(Reason::BindFailed, shader, compute);
+        }
+        ready
     }
 
     /// The bound heap holding `handle`.
@@ -1461,7 +1472,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::work_pipeline(self.pipeline as This) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -1647,6 +1658,7 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                drop_stats::bind_failure(Reason::NoFreeSlots, &stage.shader, compute);
                 return false;
             }
             if stage.shader.ambient.is_some() {
@@ -1666,7 +1678,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, &t, compute, use_, &stage.shader) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1770,7 +1782,7 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, compute, false, &stage.shader) {
                             return false;
                         }
                         continue;
@@ -1782,7 +1794,7 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased, &stage.shader) {
                             return false;
                         }
                         continue;
@@ -1833,7 +1845,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, &stage.shader) {
                     return false;
                 }
             }
@@ -1862,6 +1874,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        shader: &Shader,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1893,6 +1906,7 @@ impl State {
         if !crate::pipeline::host::bounded_root_srvs() {
             let Some((a, s)) = address.and_then(|a| Some((a, find(a)?))) else {
                 once!("a root UAV with nothing to bind: the draw is dropped");
+                drop_stats::bind_failure(Reason::RootUavNothing, shader, compute);
                 return false;
             };
             ready(a, &s);
@@ -1916,6 +1930,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
+            drop_stats::bind_failure(Reason::NoViewHeapRootUav, shader, compute);
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
@@ -1927,6 +1942,7 @@ impl State {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
                 }) else {
+                    drop_stats::bind_failure(Reason::NoFreeSlots, shader, compute);
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -1978,6 +1994,7 @@ impl State {
         param: u32,
         compute: bool,
         biased: bool,
+        shader: &Shader,
     ) -> bool {
         let heap = match self.heaps[0] {
             0 => None,
@@ -1985,6 +2002,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
+            drop_stats::bind_failure(Reason::NoViewHeapRootSrv, shader, compute);
             return false;
         };
         // A view that begins early is another view than one that does not
@@ -2001,6 +2019,7 @@ impl State {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
                 }) else {
+                    drop_stats::bind_failure(Reason::NoFreeSlots, shader, compute);
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -3095,6 +3114,7 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::record_drop(self.pipeline as This, Reason::BvhBuilderOff);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
@@ -3103,7 +3123,7 @@ impl State {
             }
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::work_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -3118,6 +3138,7 @@ impl State {
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            crate::pipeline::record_drop(self.pipeline as This, Reason::DispatchWithGraphicsPipeline);
             return;
         }
         if !self.bind(list, p, true) {
@@ -3499,6 +3520,7 @@ impl State {
                     // undefined there.)
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
+                        crate::pipeline::record_drop(self.pipeline as This, Reason::MeshGroupsCut);
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
@@ -4069,7 +4091,8 @@ impl State {
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        let lost = self.topology == RECTANGLES
+            && !crate::pipeline::work_pipeline(self.pipeline as This).is_some_and(|p| p.rects);
         if lost {
             once!("indexed rectangles not drawn");
         }
@@ -4179,6 +4202,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::record_drop(self.pipeline as This, Reason::BvhBuilderOff);
             return false;
         }
         const DRAW: u32 = 0;
@@ -4189,7 +4213,7 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::work_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -4218,6 +4242,9 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            if kind == DISPATCH {
+                crate::pipeline::record_drop(self.pipeline as This, Reason::DispatchWithGraphicsPipeline);
+            }
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
