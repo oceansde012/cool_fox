@@ -3945,6 +3945,10 @@ impl State {
                 }
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
+                    Some(View::Constant(0, _)) if crate::vl_fixes() => {
+                        // A null constant buffer view (upstream VIctory #2449).
+                        host.make_null(index);
+                    }
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
