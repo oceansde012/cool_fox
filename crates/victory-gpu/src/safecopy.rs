@@ -733,6 +733,7 @@ mod tests {
     #[test]
     fn a_guard_page_fails_the_copy_and_stays_a_guard_page() {
         assert!(on());
+        crate::watch::GUARD_REARM_IN_TEST.set(Some(true));
         let (a, mut to) = (Pages::new(2 << 12), vec![0u8; 2 << 12]);
         let mut old = 0;
         // SAFETY: pages of our allocation; the second is made a guard page.
@@ -744,6 +745,7 @@ mod tests {
             assert!(!copy(to.as_mut_ptr(), a.0, 8192));
         }
         assert!(guarded(a.0.addr() + 4096), "the guard flag was consumed");
+        crate::watch::GUARD_REARM_IN_TEST.set(None);
     }
 
     /// Two pages, the second a guard page.
@@ -764,30 +766,35 @@ mod tests {
     #[test]
     fn a_guard_page_in_the_destination_fails_a_copy_and_stays_guarded() {
         assert!(on());
+        crate::watch::GUARD_REARM_IN_TEST.set(Some(true));
         let pages = guard_second_page();
         let at = pages.0.addr() + 4096;
         let src = vec![0x5Au8; 4096];
         // SAFETY: the destination is a guard page of our allocation; the source is ours.
         assert!(!unsafe { copy(at as *mut u8, src.as_ptr(), 4096) });
         assert!(guarded(at), "the copy's fault cleared the guard flag");
+        crate::watch::GUARD_REARM_IN_TEST.set(None);
     }
 
     /// A put into a guard page fails, and the page stays a guard page.
     #[test]
     fn a_guard_page_in_the_destination_fails_a_put_and_stays_guarded() {
         assert!(on());
+        crate::watch::GUARD_REARM_IN_TEST.set(Some(true));
         let pages = guard_second_page();
         let at = pages.0.addr() + 4096;
         let (was, now) = (vec![0u8; 4096], vec![0x5Au8; 4096]);
         // SAFETY: as above; every dword differs, so every block is written.
         assert!(!unsafe { put_changed(at as *mut u8, &was, &now) });
         assert!(guarded(at), "the put's fault cleared the guard flag");
+        crate::watch::GUARD_REARM_IN_TEST.set(None);
     }
 
     /// A merge into a guard page fails, and the page stays a guard page.
     #[test]
     fn a_guard_page_in_the_destination_fails_a_merge_and_stays_guarded() {
         assert!(on());
+        crate::watch::GUARD_REARM_IN_TEST.set(Some(true));
         let pages = guard_second_page();
         let at = pages.0.addr() + 4096;
         let (now, mut held) = (vec![0x5Au8; 4096], vec![0u8; 4096]);
@@ -795,5 +802,6 @@ mod tests {
         let merged = unsafe { merge(at as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false) };
         assert!(!merged.there);
         assert!(guarded(at), "the merge's fault cleared the guard flag");
+        crate::watch::GUARD_REARM_IN_TEST.set(None);
     }
 }

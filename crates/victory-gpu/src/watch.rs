@@ -4776,6 +4776,23 @@ fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     g
 }
 
+static GUARD_REARM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GUARD_REARM_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Rearm guard pages that fail a copy (`VICTORY_GUARD_REARM=1`, off by default).
+fn guard_rearm() -> bool {
+    #[cfg(test)]
+    if let Some(on) = GUARD_REARM_IN_TEST.get() {
+        return on;
+    }
+    // The cache is initialized before the handler is registered. `get` never blocks.
+    GUARD_REARM.get().copied().unwrap_or(false)
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
@@ -4808,9 +4825,9 @@ pub(crate) fn install() {
         {
             return match ours {
                 Some(exit) => {
-                    // A guard page of title memory fails the copy as the kernel's read would: the
-                    // fault cleared its guard flag, so it is set again (or counted, if it cannot be).
-                    if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION {
+                    // A guard page of title memory fails the copy as the kernel's read would.
+                    // If enabled, restore the flag the fault cleared.
+                    if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION && guard_rearm() {
                         rearm_guard((r.NumberParameters >= 2).then(|| r.ExceptionInformation[1]));
                     }
                     fail(exit)
@@ -4922,6 +4939,7 @@ pub(crate) fn install() {
         if fast_asked() || switched {
             FAST_USED.store(true, std::sync::atomic::Ordering::Release);
         }
+        GUARD_REARM.get_or_init(|| std::env::var_os("VICTORY_GUARD_REARM").is_some_and(|v| v == "1"));
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }
@@ -7713,6 +7731,39 @@ mod rearm_tests {
         MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE,
         VirtualAlloc, VirtualFree, VirtualQuery,
     };
+
+    #[test]
+    fn a_guard_page_fails_the_copy_without_rearming_when_off() {
+        copy_from_guard_page(false);
+    }
+
+    #[test]
+    fn a_guard_page_fails_the_copy_and_rearms_when_on() {
+        copy_from_guard_page(true);
+    }
+
+    fn copy_from_guard_page(rearm: bool) {
+        let _submitting = SUBMITTING.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(crate::safecopy::on());
+        // SAFETY: a fresh guard page of our own.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), KERNEL_PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD)
+        };
+        assert!(!page.is_null());
+        let mut byte = 0u8;
+        GUARD_REARM_IN_TEST.set(Some(rearm));
+        // SAFETY: the destination is valid and the handler catches the source's guard fault.
+        let copied = unsafe { crate::safecopy::copy(&mut byte, page.cast(), 1) };
+        GUARD_REARM_IN_TEST.set(None);
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a valid out pointer of the right size.
+        let queried = unsafe { VirtualQuery(page, &mut info, size_of_val(&info)) };
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+        assert!(!copied, "a guard-page fault must fail the copy");
+        assert_ne!(queried, 0);
+        assert_eq!(info.Protect & PAGE_GUARD != 0, rearm);
+    }
 
     /// A committed page is guarded again; one that is not committed any more is
     /// not, and that is counted, as is a fault that gave no address.
