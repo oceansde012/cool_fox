@@ -56,6 +56,11 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
+fn decal_args_left_out(shaders: &[Arc<Shader>], max_wave: u32, skip: bool) -> Option<&'static str> {
+    (skip && max_wave == 32 && named(shaders, b"CS_UpdateDecalArgs"))
+        .then_some("draws decals from a triangle collector this host drops, left out")
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -81,7 +86,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
-    None
+    // On 32-lane hosts, CS_CollectTriangles_Meshlets has no wave32 form, so
+    // CS_UpdateDecalArgs builds draw arguments from counts nobody wrote.
+    static SKIP_DECAL_ARGS: OnceLock<bool> = OnceLock::new();
+    let skip_decals = *SKIP_DECAL_ARGS.get_or_init(|| std::env::var_os("VICTORY_DECAL_ARGS_SKIP").is_some_and(|v| v == "1"));
+    let [max_wave, ..] = victory_shader::emit::host_settings();
+    decal_args_left_out(shaders, max_wave, skip_decals)
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
@@ -558,6 +568,22 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decal_args_are_left_out_only_when_enabled_on_wave32() {
+        let decal = [super::super::shader("compute", b"CS_UpdateDecalArgs\0")];
+        let collector = [super::super::shader("compute", b"CS_CollectTriangles_Meshlets\0")];
+        let pixel = [super::super::shader("pixel", b"pixel test: CS_UpdateDecalArgs\0")];
+
+        assert_eq!(
+            decal_args_left_out(&decal, 32, true),
+            Some("draws decals from a triangle collector this host drops, left out"),
+        );
+        assert_eq!(decal_args_left_out(&decal, 32, false), None);
+        assert_eq!(decal_args_left_out(&decal, 64, true), None);
+        assert_eq!(decal_args_left_out(&collector, 32, true), None);
+        assert_eq!(decal_args_left_out(&pixel, 32, true), None);
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
