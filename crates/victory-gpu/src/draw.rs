@@ -14,6 +14,7 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
+use crate::descriptor::host::{HostHeap, heap_id_release_on};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -402,6 +403,32 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// The dynamic slots the list holds: title heap, first and count, with the
+/// allocating host heap's ID when identity checking is enabled.
+enum DynamicSlots {
+    Address(Vec<(usize, u32, u32)>),
+    HeapId(Vec<(usize, u64, u32, u32)>),
+}
+
+impl Default for DynamicSlots {
+    fn default() -> Self {
+        if heap_id_release_on() {
+            Self::HeapId(Vec::new())
+        } else {
+            Self::Address(Vec::new())
+        }
+    }
+}
+
+impl DynamicSlots {
+    fn push(&mut self, heap: usize, host: &HostHeap, first: u32, n: u32) {
+        match self {
+            Self::Address(slots) => slots.push((heap, first, n)),
+            Self::HeapId(slots) => slots.push((heap, host.id(), first, n)),
+        }
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -459,9 +486,8 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    /// Given back when the list has run, is reset or released.
+    dynamic: DynamicSlots,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -478,8 +504,17 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        match &self.dynamic {
+            DynamicSlots::Address(slots) => {
+                for &(heap, first, n) in slots {
+                    crate::descriptor::release_dynamic(heap, first, n);
+                }
+            }
+            DynamicSlots::HeapId(slots) => {
+                for &(heap, id, first, n) in slots {
+                    crate::descriptor::release_dynamic_with_id(heap, id, first, n);
+                }
+            }
         }
     }
 }
@@ -493,15 +528,30 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        fn give_back<T>(slots: &mut Vec<T>, tables_gone: bool, mut release: impl FnMut(T)) -> bool {
+            if tables_gone && slots.is_empty() {
+                return false;
+            }
+            if tables_gone {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+            }
+            for slot in slots.drain(..) {
+                release(slot);
+            }
+            true
+        }
+
+        let returned = match &mut self.dynamic {
+            DynamicSlots::Address(slots) => give_back(slots, self.tables_gone, |(heap, first, n)| {
+                crate::descriptor::release_dynamic(heap, first, n);
+            }),
+            DynamicSlots::HeapId(slots) => give_back(slots, self.tables_gone, |(heap, id, first, n)| {
+                crate::descriptor::release_dynamic_with_id(heap, id, first, n);
+            }),
+        };
+        if !returned {
             return;
-        }
-        if self.tables_gone {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
-        }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -1929,7 +1979,7 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push(key.0, host, index, 1);
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2003,7 +2053,7 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push(key.0, host, index, 1);
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -3770,7 +3820,7 @@ impl State {
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+                .push(std::ptr::from_ref(heap) as usize, host, first, n);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

@@ -111,7 +111,19 @@ impl Made {
     }
 }
 
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Whether dynamic slot releases check the allocating host heap's identity.
+pub(crate) fn heap_id_release_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NVRT_HEAP_ID_RELEASE").is_some_and(|v| v == "1"))
+}
+
 pub(crate) struct HostHeap {
+    /// Identity of this host heap instance (0 when off), checked by
+    /// [`Self::release_with_id`] so a stale list resetting after a title heap
+    /// was replaced at the same address does not free the new heap's slots.
+    id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -1591,6 +1603,11 @@ impl HostHeap {
             })
             .flatten();
         let h = HostHeap {
+            id: if heap_id_release_on() {
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            },
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2771,6 +2788,19 @@ impl HostHeap {
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
         }
+    }
+
+    /// Identity of this host heap instance (see [`Self::release_with_id`]).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Gives back `n` dynamic slots, only if `id` matches this host heap.
+    pub(crate) fn release_with_id(&self, id: u64, first: u32, n: u32) {
+        if id != self.id {
+            return;
+        }
+        self.release(first, n);
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -5676,6 +5706,46 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn dynamic_slots_are_given_back_only_to_the_heap_that_took_them() {
+        if std::env::var_os("VICTORY_NVRT_HEAP_ID_RELEASE").is_none_or(|v| v != "1") {
+            return;
+        }
+        assert!(heap_id_release_on());
+        let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return; // no host GPU
+        };
+        assert_ne!(a.id(), b.id());
+        let first = a.dynamic(2).unwrap();
+        let after_alloc = a.free.load(std::sync::atomic::Ordering::Relaxed);
+        a.release_with_id(b.id(), first, 2);
+        assert_eq!(
+            a.free.load(std::sync::atomic::Ordering::Relaxed),
+            after_alloc,
+            "releasing with another heap's identity must not free slots"
+        );
+        a.release_with_id(a.id(), first, 2);
+        assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
+    }
+
+    #[test]
+    fn dynamic_slots_are_given_back_by_range_with_heap_identity_release_off() {
+        if std::env::var_os("VICTORY_NVRT_HEAP_ID_RELEASE").is_some_and(|v| v == "1") {
+            return;
+        }
+        assert!(!heap_id_release_on());
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        assert_eq!(heap.id(), 0);
+        let first = heap.dynamic(2).unwrap();
+        let after_alloc = heap.free.load(std::sync::atomic::Ordering::Relaxed);
+        heap.release(first, 2);
+        assert_eq!(heap.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
     }
 
     #[test]
