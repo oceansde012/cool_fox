@@ -255,6 +255,60 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the pipeline this thread makes has static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pipelines this thread makes while the guard lives have static
+/// samplers (`samplers`): they are made, never loaded from or stored in the
+/// library, when `VICTORY_NVRT_NO_LIB_STATIC_SAMPLERS=1` and
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS` is not `1`.
+///
+/// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
+/// table of its own and puts their places in that table into the compiled
+/// pipeline. A pipeline loaded from the library in another process keeps the
+/// places of the process that stored it; where that process made other
+/// static samplers first, they are other samplers. Measured
+/// (`examples/lut3d_probe.rs`): a pipeline whose root signature has a point,
+/// a linear and a trilinear sampler, stored, then loaded in a process that
+/// made ten other static samplers before its own, sampled a 3D table
+/// through the linear one unfiltered (every result a table entry); made in
+/// that process instead, filtered. In the title, PS_CompositeNMB loaded so
+/// read its colour-grading tables unfiltered: posterized light in steps of
+/// 0.44 stops with green and magenta fringes (2026-11-26 runs; made in the
+/// run, the image was smooth). Every loaded pipeline with static samplers
+/// may read through another one's: other filters, address modes, levels
+/// and comparisons.
+/// shortcut: they are compiled every run (the driver's own cache on disk
+/// makes that quick); a fixed order of static samplers made before any
+/// pipeline would let the library keep them again.
+pub(crate) fn with_static_samplers(samplers: bool) -> Option<StaticSamplers> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    ON.get_or_init(|| {
+        std::env::var_os("VICTORY_NVRT_NO_LIB_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+    })
+    .then(|| StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept())))
+}
+
+/// While it lives, the pipelines this thread makes skip the library if they
+/// have static samplers ([`with_static_samplers`]); the setting before it
+/// comes back when it is dropped.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
+/// loaded from and stored in the library too, as before.
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+    })
 }
 
 /// Names the pipeline this thread makes next.
@@ -514,13 +568,15 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
+/// With no static-sampler guard, the library is used as usual.
 pub(crate) fn pipeline(
     name: &str,
+    static_samplers: Option<&StaticSamplers>,
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let Some(library) = library().filter(|_| static_samplers.is_none() || !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -794,6 +850,80 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// A pipeline with static samplers is made, not looked up in the library
+    /// (with or without a host); the guard gives the setting back.
+    #[test]
+    fn pipelines_with_static_samplers_skip_the_library() {
+        if std::env::var_os("VICTORY_NVRT_NO_LIB_STATIC_SAMPLERS").is_none_or(|v| v != "1")
+            || std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+        {
+            // The switch is cached for the process. Run the opt-in case separately.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["pipeline::library::tests::pipelines_with_static_samplers_skip_the_library", "--exact"])
+                .env("VICTORY_NVRT_NO_LIB_STATIC_SAMPLERS", "1")
+                .env_remove("VICTORY_LIBRARY_STATIC_SAMPLERS")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let looked = std::cell::Cell::new(false);
+        let created = std::cell::Cell::new(false);
+        {
+            let guard = with_static_samplers(true).expect("switch enabled");
+            let made = pipeline(
+                "with static samplers",
+                Some(&guard),
+                |_, _| {
+                    looked.set(true);
+                    Err(windows::core::Error::empty())
+                },
+                || {
+                    created.set(true);
+                    Err(windows::core::Error::empty())
+                },
+            );
+            assert!(made.is_err());
+            assert!(!looked.get(), "the library was asked");
+            assert!(created.get());
+            {
+                let _inner = with_static_samplers(false).expect("switch enabled");
+                assert!(!STATIC_SAMPLERS.get());
+            }
+            assert!(STATIC_SAMPLERS.get());
+        }
+        assert!(!STATIC_SAMPLERS.get());
+    }
+
+    #[test]
+    fn pipelines_with_static_samplers_use_the_library_by_default() {
+        if std::env::var_os("VICTORY_NVRT_NO_LIB_STATIC_SAMPLERS").is_some_and(|v| v == "1") {
+            return;
+        }
+        let guard = with_static_samplers(true);
+        assert!(guard.is_none());
+        assert!(!STATIC_SAMPLERS.get());
+        let library_available = library().is_some();
+        let looked = std::cell::Cell::new(false);
+        let created = std::cell::Cell::new(false);
+        let made = pipeline(
+            "with static samplers",
+            guard.as_ref(),
+            |_, _| {
+                looked.set(true);
+                Err(windows::core::Error::empty())
+            },
+            || {
+                created.set(true);
+                Err(windows::core::Error::empty())
+            },
+        );
+        assert!(made.is_err());
+        assert_eq!(looked.get(), library_available);
+        assert!(created.get());
     }
 
     #[test]
